@@ -1,41 +1,40 @@
+import json
 import logging
-from fastapi import APIRouter, Header, HTTPException
 
-from app.services.orchestrator import enqueue_task
+from fastapi import APIRouter, BackgroundTasks, Header, HTTPException, Request
+
+from app.core.config import get_settings
+from app.core.security import verify_trello_signature
+from app.services.orchestrator import READY_LIST, process_card
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
 
 
-@router.post("/")
-async def trello_webhook(payload: dict, x_trello_webhook: str = Header(None)) -> dict:
-    if not x_trello_webhook:
-        raise HTTPException(status_code=401)
+@router.post("/", status_code=202)
+async def trello_webhook(
+    request: Request, background: BackgroundTasks, x_trello_webhook: str = Header("")
+) -> dict:
+    settings = get_settings()
+    body = await request.body()
+    if not verify_trello_signature(
+        settings.trello_api_secret, settings.trello_callback_url, body, x_trello_webhook
+    ):
+        raise HTTPException(status_code=401, detail="Invalid Trello signature")
 
-    action = payload.get("action", {})
-    if action.get("type") != "updateCard":
-        logger.info("Ignoring Trello webhook: action type %s", action.get("type"))
-        return {"ignored": True}
+    action = json.loads(body).get("action") or {}
+    data = action.get("data") or {}
+    card_id = (data.get("card") or {}).get("id")
+    moved_to = (data.get("listAfter") or {}).get("name")
+    if action.get("type") != "updateCard" or moved_to != READY_LIST or not card_id:
+        return {"status": "ignored"}
 
-    list_after = action.get("data", {}).get("listAfter", {}) or {}
-    if list_after.get("name") != "AI Ready":
-        logger.info("Ignoring Trello webhook: listAfter %s", list_after.get("name"))
-        return {"ignored": True}
-
-    task = await enqueue_task(payload)
-    if task is None:
-        logger.warning("Ignoring Trello webhook: missing repo attachment and no REPO_URL set")
-        return {"ignored": True, "reason": "missing repo attachment on card"}
+    # Trello retries slow webhooks and an agent run takes minutes, so answer first.
+    background.add_task(process_card, card_id)
     return {"status": "accepted"}
 
 
-@router.get("/")
+@router.api_route("/", methods=["GET", "HEAD"])
 async def trello_webhook_verification() -> dict:
-    # Trello calls GET/HEAD during webhook creation to verify the endpoint.
+    """Trello calls this once when the webhook is created."""
     return {"status": "ok"}
-
-
-@router.head("/")
-async def trello_webhook_head() -> None:
-    # Respond 200 for Trello HEAD verification.
-    return None

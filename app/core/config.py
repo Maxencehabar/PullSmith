@@ -1,29 +1,27 @@
 from functools import lru_cache
-from pydantic import HttpUrl
-from pydantic_settings import BaseSettings
+
+from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 class Settings(BaseSettings):
-    environment: str = "local"
-    trello_webhook_secret: str = ""
-    github_webhook_secret: str = ""
-    queue_url: str = ""
-    repo_root: str = "/tmp/repos"
-    runner_image: str = ""
-    github_app_id: str = ""
-    github_private_key: str = ""
-    github_pat: str = ""
-    trello_api_key: str = ""
-    trello_token: str = ""
+    model_config = SettingsConfigDict(env_file=".env", case_sensitive=False, extra="ignore")
+
     trello_key: str = ""
-    trello_akey: str = ""
+    trello_token: str = ""
     trello_board_id: str = ""
+    # Both are needed to check that a webhook call really comes from Trello.
+    trello_api_secret: str = ""
+    trello_callback_url: str = ""
+
+    github_pat: str = ""
+
     openai_api_key: str = ""
     openai_model: str = "gpt-4o-mini"
 
-    class Config:
-        env_file = ".env"
-        case_sensitive = False
+    # Command run in the cloned repo after the agent, e.g. "npm ci && npm test". Empty = no check.
+    test_command: str = ""
+    agent_timeout_seconds: int = 1800
+    test_timeout_seconds: int = 900
 
 
 @lru_cache(maxsize=1)

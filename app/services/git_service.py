@@ -1,103 +1,79 @@
+import base64
 import logging
+import os
 import subprocess
-from dataclasses import dataclass
 from pathlib import Path
-from typing import Optional
 
 import httpx
 
+from app.domain.models import RunFailed
+
 logger = logging.getLogger(__name__)
 
-
-@dataclass
-class RepoInfo:
-    owner: str
-    name: str
-    clone_url: str
+BOT_NAME = "pullsmith-bot"
+BOT_EMAIL = "pullsmith-bot@users.noreply.github.com"
 
 
-def _run(cmd: list[str], cwd: Path) -> str:
-    result = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True)
+def _git(*args: str, cwd: Path | None = None, token: str = "") -> str:
+    """Run git. The token travels in the environment, so it is never in .git/config, argv or logs."""
+    env = {
+        **os.environ,
+        "GIT_TERMINAL_PROMPT": "0",
+        "GIT_AUTHOR_NAME": BOT_NAME,
+        "GIT_AUTHOR_EMAIL": BOT_EMAIL,
+        "GIT_COMMITTER_NAME": BOT_NAME,
+        "GIT_COMMITTER_EMAIL": BOT_EMAIL,
+    }
+    if token:
+        basic = base64.b64encode(f"x-access-token:{token}".encode()).decode()
+        env |= {
+            "GIT_CONFIG_COUNT": "1",
+            "GIT_CONFIG_KEY_0": "http.https://github.com/.extraHeader",
+            "GIT_CONFIG_VALUE_0": f"Authorization: Basic {basic}",
+        }
+    # Hooks are off: the agent could have written one, and it would run with our environment.
+    cmd = ["git", "-c", f"core.hooksPath={os.devnull}", *args]
+    result = subprocess.run(cmd, check=False, cwd=cwd, env=env, capture_output=True, text=True)
     if result.returncode != 0:
-        logger.error("Command %s failed: %s", " ".join(cmd), result.stderr)
-        raise subprocess.CalledProcessError(result.returncode, cmd, result.stdout, result.stderr)
+        logger.error("git %s failed: %s", args[0], result.stderr.strip())
+        raise RunFailed(f"git {args[0]} failed, see the server logs.")
     return result.stdout.strip()
 
 
-def ensure_git_config(repo_path: Path, user: str = "codex-bot", email: str = "codex@example.com") -> None:
-    _run(["git", "config", "user.name", user], cwd=repo_path)
-    _run(["git", "config", "user.email", email], cwd=repo_path)
+def clone_repo(url: str, branch: str, target: Path, token: str) -> Path:
+    logger.info("Cloning %s (branch %s)", url, branch)
+    _git("clone", "--branch", branch, "--", url, str(target), token=token)
+    return target
 
 
-def create_branch(repo_path: Path, branch: str, base: Optional[str] = None) -> None:
-    if base:
-        _run(["git", "checkout", base], cwd=repo_path)
-    logger.info("Checking out branch %s", branch)
-    _run(["git", "checkout", "-B", branch], cwd=repo_path)
+def has_changes(repo: Path) -> bool:
+    return bool(_git("status", "--porcelain", cwd=repo))
 
 
-def commit_all(repo_path: Path, message: str) -> bool:
-    status = _run(["git", "status", "--porcelain"], cwd=repo_path)
-    if not status:
-        logger.info("No changes to commit")
-        return False
-    _run(["git", "add", "-A"], cwd=repo_path)
-    _run(["git", "commit", "-m", message], cwd=repo_path)
-    return True
+def branch_exists_remote(repo: Path, branch: str, token: str) -> bool:
+    return bool(_git("ls-remote", "--heads", "origin", f"refs/heads/{branch}", cwd=repo, token=token))
 
 
-def branch_exists_remote(repo_path: Path, branch: str) -> bool:
-    try:
-        out = _run(["git", "ls-remote", "--heads", "origin", branch], cwd=repo_path)
-        return bool(out)
-    except subprocess.CalledProcessError:
-        return False
+def commit_all(repo: Path, branch: str, message: str) -> None:
+    _git("checkout", "-B", branch, cwd=repo)
+    _git("add", "-A", cwd=repo)
+    _git("commit", "-m", message, cwd=repo)
 
 
-def push_branch(repo_path: Path, branch: str, token: Optional[str] = None) -> None:
-    remote_url = _run(["git", "config", "--get", "remote.origin.url"], cwd=repo_path)
-    if token and remote_url.startswith("https://github.com/"):
-        # Inject token for push
-        authed = remote_url.replace("https://github.com/", f"https://{token}@github.com/")
-        _run(["git", "remote", "set-url", "origin", authed], cwd=repo_path)
-    logger.info("Pushing branch %s", branch)
-    _run(["git", "push", "-u", "origin", branch], cwd=repo_path)
-    # restore remote url if it was changed
-    if token and remote_url.startswith("https://github.com/"):
-        _run(["git", "remote", "set-url", "origin", remote_url], cwd=repo_path)
+def push_branch(repo: Path, branch: str, token: str) -> None:
+    logger.info("Pushing %s", branch)
+    _git("push", "origin", branch, cwd=repo, token=token)
 
 
-def parse_repo_info(url: str) -> RepoInfo:
-    cleaned = url
-    if cleaned.endswith(".git"):
-        cleaned = cleaned[:-4]
-    if cleaned.startswith("https://github.com/"):
-        parts = cleaned.split("https://github.com/", 1)[1].split("/")
-    elif cleaned.startswith("git@github.com:"):
-        parts = cleaned.split("git@github.com:", 1)[1].split("/")
-    else:
-        raise ValueError(f"Unsupported repo url: {url}")
-    owner, name = parts[0], parts[1]
-    return RepoInfo(owner=owner, name=name, clone_url=url)
-
-
-def create_pull_request(
-    repo_url: str,
-    head_branch: str,
-    base_branch: str,
-    title: str,
-    body: str,
-    token: str,
-) -> str:
-    repo = parse_repo_info(repo_url)
-    api_url = f"https://api.github.com/repos/{repo.owner}/{repo.name}/pulls"
-    headers = {"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json"}
-    payload = {"title": title, "head": head_branch, "base": base_branch, "body": body}
-    logger.info("Creating pull request %s -> %s/%s", head_branch, repo.owner, repo.name)
-    resp = httpx.post(api_url, headers=headers, json=payload, timeout=10)
+def create_pull_request(repo_url: str, head: str, base: str, title: str, body: str, token: str) -> str:
+    slug = repo_url.removeprefix("https://github.com/")
+    resp = httpx.post(
+        f"https://api.github.com/repos/{slug}/pulls",
+        headers={"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json"},
+        json={"title": title, "head": head, "base": base, "body": body},
+        timeout=15,
+    )
     if resp.status_code >= 300:
-        logger.error("Failed to create PR: %s", resp.text)
-        raise RuntimeError(f"Failed to create PR: {resp.status_code}")
-    pr_url = resp.json().get("html_url", "")
-    logger.info("Created PR: %s", pr_url)
-    return pr_url
+        logger.error("GitHub refused the pull request (%s): %s", resp.status_code, resp.text)
+        raise RunFailed(f"The branch {head} is pushed, but GitHub refused the pull request.")
+    return resp.json()["html_url"]

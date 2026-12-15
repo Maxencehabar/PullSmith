@@ -1,19 +1,19 @@
-import hmac
+import base64
 import hashlib
-from typing import Optional
+import hmac
+import os
+
+# Never handed to the coding agent or to the test command of the target repo.
+SECRET_ENV_PREFIXES = ("TRELLO_", "GITHUB_", "GH_", "OPENAI_")
 
 
-def verify_signature(secret: str, signature: str, payload: bytes, algo: str = "sha256") -> bool:
-    if not secret or not signature:
+def verify_trello_signature(secret: str, callback_url: str, body: bytes, signature: str) -> bool:
+    """Trello signs each call with base64(HMAC-SHA1(api secret, body + callback URL))."""
+    if not secret or not callback_url or not signature:
         return False
-    digestmod = hashlib.sha256 if algo == "sha256" else hashlib.sha1
-    expected = hmac.new(secret.encode(), payload, digestmod).hexdigest()
-    # GitHub format: sha256=...
-    provided = signature.split("=")[-1]
-    return hmac.compare_digest(expected, provided)
+    digest = hmac.new(secret.encode(), body + callback_url.encode(), hashlib.sha1).digest()
+    return hmac.compare_digest(base64.b64encode(digest), signature.encode())
 
 
-def constant_time_equals(first: Optional[str], second: Optional[str]) -> bool:
-    if not first or not second:
-        return False
-    return hmac.compare_digest(first, second)
+def env_without_secrets() -> dict[str, str]:
+    return {k: v for k, v in os.environ.items() if not k.upper().startswith(SECRET_ENV_PREFIXES)}

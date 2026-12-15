@@ -1,11 +1,11 @@
+from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 
 @contextmanager
-def temp_sandbox(prefix: str = "codex-run-", base: Path | None = None):
-    if base:
-        base.mkdir(parents=True, exist_ok=True)
-    with TemporaryDirectory(prefix=prefix, dir=base) as tmpdir:
+def temp_workspace() -> Iterator[Path]:
+    """A throwaway directory per run. It isolates files between runs, it is not a security boundary."""
+    with TemporaryDirectory(prefix="pullsmith-") as tmpdir:
         yield Path(tmpdir)

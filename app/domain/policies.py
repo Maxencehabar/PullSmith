@@ -1,34 +1,36 @@
 import re
-from pathlib import Path
-from typing import Iterable
 
-
-def allowed_path(path: Path, roots: Iterable[Path]) -> bool:
-    return any(path.resolve().is_relative_to(root.resolve()) for root in roots)
+MAX_BRANCH_LENGTH = 50
 
 
 def sanitize_branch_name(raw: str) -> str:
-    cleaned = raw.strip().lower()
-    cleaned = re.sub(r"[^a-z0-9._-]+", "-", cleaned)
-    cleaned = cleaned.strip("-._")
-    return cleaned or "main"
+    cleaned = re.sub(r"[^a-z0-9._-]+", "-", raw.strip().lower())
+    cleaned = re.sub(r"\.{2,}", ".", cleaned)  # git refuses ".." in a ref
+    return cleaned.strip("-._") or "update"
 
 
-def is_valid_branch_name(name: str) -> bool:
-    return bool(re.match(r"^(feat|fix)/[a-z0-9._-]+$", name))
+def normalize_branch_name(name: str, suffix: str = "") -> str:
+    """Return a valid feat/... or fix/... branch. A suffix is never truncated."""
+    prefix, body = "feat/", name.strip()
+    for known in ("feat/", "fix/"):
+        if body.lower().startswith(known):
+            prefix, body = known, body[len(known) :]
+    tail = f"-{sanitize_branch_name(suffix)}" if suffix else ""
+    room = MAX_BRANCH_LENGTH - len(prefix) - len(tail)
+    body = sanitize_branch_name(sanitize_branch_name(body)[:room])
+    return f"{prefix}{body}{tail}"
 
 
-def normalize_branch_name(name: str) -> str:
-    """Ensure branch starts with feat/ or fix/, sanitize the rest."""
-    prefix = "feat/"
-    body = name
-    if name.startswith("fix/"):
-        prefix = "fix/"
-        body = name[len("fix/") :]
-    elif name.startswith("feat/"):
-        body = name[len("feat/") :]
-    body = sanitize_branch_name(body)
-    normalized = f"{prefix}{body}"
-    if not is_valid_branch_name(normalized):
-        normalized = f"{prefix}{sanitize_branch_name(body)}"
-    return normalized
+def find_github_repo(text: str) -> str:
+    """First https://github.com/<owner>/<repo> found in the text, or an empty string."""
+    match = re.search(r"https://github\.com/([\w-]+)/([\w.-]+)", text or "")
+    if not match:
+        return ""
+    owner, name = match.group(1), match.group(2).rstrip(".")
+    return f"https://github.com/{owner}/{name.removesuffix('.git')}"
+
+
+def extract_instructions(description: str) -> str:
+    """Text after "Instructions :", or the whole description when the marker is missing."""
+    match = re.search(r"Instructions\s*:\s*(.*)", description or "", re.IGNORECASE | re.DOTALL)
+    return (match.group(1) if match else description or "").strip()

@@ -1,177 +1,76 @@
-import asyncio
 import logging
-import re
-import uuid
-from pathlib import Path
-from typing import Any
+from threading import Lock
 
-import httpx
-
-from app.core.config import get_settings
-from app.domain.models import AiDevTask, Job, Task
+from app.domain.models import CardTask, RunFailed
+from app.domain.policies import find_github_repo
 from app.runner.job import run_job
-from app.workers.worker import JobQueue
-from app.services.trello_service import (
-    get_list_id_by_name,
-    has_status_label,
-    set_status_label,
-)
+from app.services import trello_service as trello
 
 logger = logging.getLogger(__name__)
-PROCESSED_FILE = Path(__file__).resolve().parents[2] / ".processed_cards"
+
+READY_LIST = "AI Ready"
+REVIEW_LIST = "In Review"
+
+_running: set[str] = set()
+_lock = Lock()
 
 
-def _find_url_in_text(text: str) -> str:
-    if not text:
-        print("description is empty")
-        return ""
-    candidates = re.findall(r"https?://[^\s\]\)]+", text)
-    print("url candidates from description", candidates)
-    if not candidates:
-        print("no url candidates in description")
-        return ""
-    url = candidates[0].rstrip(".,)")
-    print("chosen url from description", url)
-    return url
-
-
-def _fetch_card(card_id: str) -> dict[str, Any]:
-    settings = get_settings()
-    if not settings.trello_key or not settings.trello_token or not card_id:
-        return {}
-    try:
-        resp = httpx.get(
-            f"https://api.trello.com/1/cards/{card_id}",
-            params={
-                "key": settings.trello_key,
-                "token": settings.trello_token,
-                "attachments": "true",
-                "fields": "desc",
-            },
-            timeout=5,
-        )
-        resp.raise_for_status()
-        return resp.json()
-    except Exception as exc:  # noqa: BLE001
-        logger.warning("Unable to fetch Trello card %s: %s", card_id, exc)
-        return {}
-
-
-def _extract_repo(card: dict[str, Any]) -> str:
-    print("card", card)
-    attachments = card.get("attachments") or []
-    print("attachments", attachments)
-    for attachment in attachments:
-        url = attachment.get("url")
-        if url:
-            print("url", url)
-            return url
-
-    url_in_desc = _find_url_in_text(card.get("desc", ""))
-    print("url_in_desc", url_in_desc)
-    if url_in_desc:
-        return url_in_desc
-
-    full_card = _fetch_card(card.get("id", ""))
-    if full_card:
-        attachments = full_card.get("attachments") or []
-        print("attachments from fetch", attachments)
-        for attachment in attachments:
-            url = attachment.get("url")
-            if url:
-                print("url from fetched attachment", url)
-                return url
-        url_in_desc = _find_url_in_text(full_card.get("desc", ""))
-        if url_in_desc:
-            return url_in_desc
-
-    return ""
-
-
-def _extract_checklist(card: dict[str, Any]) -> list[str]:
-    checklists = card.get("checklists") or []
-    items: list[str] = []
-    for checklist in checklists:
-        for item in checklist.get("checkItems", []):
-            name = item.get("name")
-            if name:
-                items.append(name)
-    return items
-
-
-def _load_processed() -> set[str]:
-    if not PROCESSED_FILE.exists():
-        return set()
-    try:
-        return set(line.strip() for line in PROCESSED_FILE.read_text().splitlines() if line.strip())
-    except Exception:
-        return set()
-
-
-def _mark_processed(card_id: str) -> None:
-    try:
-        PROCESSED_FILE.parent.mkdir(parents=True, exist_ok=True)
-        with PROCESSED_FILE.open("a") as f:
-            f.write(card_id + "\n")
-    except Exception as exc:  # noqa: BLE001
-        logger.warning("Failed to mark card %s as processed: %s", card_id, exc)
-
-
-async def enqueue_task(payload: dict[str, Any]) -> AiDevTask:
-    card = payload.get("action", {}).get("data", {}).get("card", {})
-    full_card = _fetch_card(card.get("id", ""))
-    if full_card:
-        # Prefer fetched data for full description/attachments.
-        card = {**card, **full_card}
-    processed = _load_processed()
-    if card.get("id") in processed:
-        logger.info("Skipping card %s: already processed", card.get("id"))
+def build_task(card: dict) -> CardTask | None:
+    """Turn a Trello card into a task, or None when no GitHub repo is linked."""
+    links = [item.get("url") or "" for item in card.get("attachments") or []]
+    repo_url = next(filter(None, map(find_github_repo, [*links, card.get("desc") or ""])), "")
+    if not repo_url:
         return None
-    settings = get_settings()
-    ai_ready_list_id = (
-        get_list_id_by_name(settings.trello_board_id, "AI Ready") if settings.trello_board_id else ""
+    items = [item for lst in card.get("checklists") or [] for item in lst.get("checkItems") or []]
+    return CardTask(
+        card_id=card["id"],
+        title=card.get("name") or "",
+        description=card.get("desc") or "",
+        repo_url=repo_url,
+        acceptance_criteria=[item["name"] for item in items if item.get("name")],
     )
-    if ai_ready_list_id and card.get("idList") and card.get("idList") != ai_ready_list_id:
-        logger.info("Skipping card %s: not in AI Ready", card.get("id", ""))
-        return None
-    if settings.trello_board_id and has_status_label(card.get("id", ""), "SUBMITTED", settings.trello_board_id):
-        logger.info("Skipping card %s: already SUBMITTED", card.get("id", ""))
-        return None
-    if settings.trello_board_id and has_status_label(card.get("id", ""), "WORKING", settings.trello_board_id):
-        logger.info("Skipping card %s: already WORKING", card.get("id", ""))
-        return None
-    task = AiDevTask(
-        task_id=card.get("id", ""),
-        title=card.get("name", ""),
-        description=card.get("desc", ""),
-        repo=_extract_repo(card),
-        base_branch="main",
-        acceptance_criteria=_extract_checklist(card),
-    )
-    print("task", task)
-    if not task.repo:
-        logger.warning("Skipping card %s: no repo URL in attachment or description", task.task_id)
-        return None
-    success = await run_job(task)
-    if success:
-        _mark_processed(task.task_id)
-    return task
 
 
-class Orchestrator:
-    def __init__(self, queue: JobQueue | None = None) -> None:
-        self.queue = queue or JobQueue()
-        self._worker_started = False
-
-    async def start_worker(self) -> None:
-        if self._worker_started:
+def process_card(card_id: str) -> None:
+    """Run one card from start to finish. The same card never runs twice at once."""
+    with _lock:
+        if card_id in _running:
+            logger.info("Card %s is already running", card_id)
             return
-        self._worker_started = True
-        asyncio.create_task(self.queue.work(run_job))
-        logger.info("Runner worker started")
+        _running.add(card_id)
+    try:
+        _process(card_id)
+    except Exception:
+        logger.exception("Card %s: unexpected error", card_id)
+    finally:
+        with _lock:
+            _running.discard(card_id)
 
-    async def submit_task(self, task: Task) -> Job:
-        job = Job(id=str(uuid.uuid4()), task=task)
-        await self.queue.enqueue(job)
-        logger.info("Submitted task %s for repo %s", job.id, task.repo_url)
-        return job
+
+def _process(card_id: str) -> None:
+    card = trello.get_card(card_id)
+    labels = {(label.get("name") or "").upper() for label in card.get("labels") or []}
+    if labels & trello.STATUS_LABELS:
+        logger.info("Card %s already has a status label, skipping", card_id)
+        return
+    if card.get("idList") != trello.get_list_id(READY_LIST):
+        logger.info("Card %s has left the %s list, skipping", card_id, READY_LIST)
+        return
+    task = build_task(card)
+    if task is None:
+        trello.add_comment(card_id, "I need a https://github.com/owner/repo link on this card.")
+        return
+
+    trello.set_status(card_id, "WORKING")
+    try:
+        pr_url = run_job(task)
+    except Exception as exc:
+        logger.exception("Card %s failed", card_id)
+        reason = str(exc) if isinstance(exc, RunFailed) else "Unexpected error, see the server logs."
+        # Without this the card would keep its WORKING label and could never be retried.
+        trello.set_status(card_id, None)
+        trello.add_comment(card_id, f"Run failed. {reason}")
+        return
+    trello.set_status(card_id, "SUBMITTED")
+    trello.add_comment(card_id, f"Pull request ready for review: {pr_url}")
+    trello.move_card(card_id, REVIEW_LIST)

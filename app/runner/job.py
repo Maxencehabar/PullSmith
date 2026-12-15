@@ -1,109 +1,52 @@
 import logging
-import re
-from pathlib import Path
-from typing import Any
 
 from app.core.config import get_settings
-from app.domain.models import AiDevTask, Job, JobState, Task
-from app.runner.repo import clone_repo
-from app.runner.sandbox import temp_sandbox
+from app.domain.models import CardTask, RunFailed
+from app.domain.policies import extract_instructions, normalize_branch_name
+from app.runner.sandbox import temp_workspace
 from app.runner.verifier import run_tests
-from app.services.codex_agent import CodexResult, run_codex_plan
-from app.services.git_service import (
-    branch_exists_remote,
-    commit_all,
-    create_branch,
-    create_pull_request,
-    ensure_git_config,
-    push_branch,
-)
-from app.services.trello_service import add_comment, get_list_id_by_name, move_card_to_list, set_status_label
+from app.services import git_service as git
+from app.services.codex_agent import run_codex
 from app.services.llm import propose_branch_and_commit
-from app.domain.policies import normalize_branch_name, sanitize_branch_name
 
 logger = logging.getLogger(__name__)
-SANDBOX_BASE = Path("/Users/maxencehabar/Documents/PullSmith/.tmp")
 
 
-def _extract_instructions(description: str) -> str:
-    """Return text after 'Instructions :' (any spacing/newline), or the whole description if absent."""
-    if not description:
-        return ""
-    match = re.search(r"Instructions\s*:\s*(.*)", description, re.IGNORECASE | re.DOTALL)
-    if match:
-        return match.group(1).strip()
-    return description.strip()
+def build_prompt(task: CardTask) -> str:
+    instructions = extract_instructions(task.description) or task.title
+    if not task.acceptance_criteria:
+        return instructions
+    criteria = "\n".join(f"- {item}" for item in task.acceptance_criteria)
+    return f"{instructions}\n\nAcceptance criteria:\n{criteria}"
 
 
-async def run_job(job: Any) -> bool:
-    job_obj = job if isinstance(job, Job) else None
-    task: Task | AiDevTask = job.task if job_obj else job
-    if job_obj:
-        job_obj.state = JobState.running
-    success = False
-    try:
-        settings = get_settings()
-        repo_url = task.repo_url if isinstance(task, Task) else task.repo
-        branch = task.branch if isinstance(task, Task) else task.base_branch
-        description = task.description or getattr(task, "title", "")
-        instructions = _extract_instructions(description)
-        print("instructions", instructions)
-        logger.info("Starting job with repo %s branch %s", repo_url, branch)
-        if isinstance(task, AiDevTask) and settings.trello_board_id:
-            try:
-                set_status_label(task.task_id, "WORKING", settings.trello_board_id)
-            except Exception:
-                logger.warning("Could not set Trello status to WORKING for %s", getattr(task, "task_id", ""))
-        with temp_sandbox(base=SANDBOX_BASE) as sandbox:
-            repo_path = clone_repo(repo_url, branch, sandbox)
-            logger.info("Cloned repo to %s", repo_path)
-            codex_result: CodexResult = run_codex_plan(repo_path, instructions)
-            run_tests(repo_path)
-            ensure_git_config(repo_path)
-            raw_id = task.task_id if isinstance(task, AiDevTask) else getattr(task, "reference", "codex")
-            branch_suggestion, commit_msg = propose_branch_and_commit(
-                "",
-                instructions,
-            )
-            branch_name = normalize_branch_name(branch_suggestion)[:50] or normalize_branch_name(f"feat/{sanitize_branch_name(raw_id)}")[:50]
-            if branch_exists_remote(repo_path, branch_name):
-                suffix_source = task.task_id if isinstance(task, AiDevTask) else getattr(task, "reference", "update")
-                suffix = sanitize_branch_name(suffix_source)
-                prefix, body = branch_name.split("/", 1)
-                body = f"{body}-{suffix}" if suffix else body
-                branch_name = normalize_branch_name(f"{prefix}/{body}")[:60]
-            create_branch(repo_path, branch_name, base=branch)
-            if not commit_all(repo_path, commit_msg):
-                logger.info("No changes to commit for %s", raw_id)
-                return
-            if not settings.github_pat:
-                logger.error("GITHUB_PAT not set; cannot push or open PR")
-                return
-            push_branch(repo_path, branch_name, token=settings.github_pat)
-            pr_title = getattr(task, "title", None) or getattr(task, "pr_title", None) or f"Codex update {raw_id}"
-            pr_body = instructions or getattr(task, "pr_body", "") or description
-            pr_url = create_pull_request(repo_url, branch_name, branch, pr_title, pr_body, token=settings.github_pat)
-            logger.info("PR created: %s", pr_url)
-            if isinstance(task, AiDevTask):
-                board_id = settings.trello_board_id
-                list_id = get_list_id_by_name(board_id, "In Review") if board_id else ""
-                if list_id:
-                    move_card_to_list(task.task_id, list_id)
-                try:
-                    if board_id:
-                        set_status_label(task.task_id, "SUBMITTED", board_id)
-                except Exception:
-                    logger.warning("Could not set Trello status to SUBMITTED for %s", task.task_id)
-                add_comment(task.task_id, f"PR created: {pr_url}")
-            success = True
-        if job_obj:
-            job_obj.state = JobState.succeeded if success else JobState.failed
-            logger.info("Job %s %s", job_obj.id, "succeeded" if success else "failed")
-    except Exception as exc:  # noqa: BLE001
-        if job_obj:
-            job_obj.state = JobState.failed
-            job_obj.add_log(str(exc))
-            logger.exception("Job %s failed: %s", job_obj.id, exc)
-        else:
-            logger.exception("Job failed: %s", exc)
-    return success
+def run_job(task: CardTask) -> str:
+    """Clone, run the agent, test, push, open the pull request. Returns its URL."""
+    settings = get_settings()
+    if not settings.github_pat:
+        raise RunFailed("GITHUB_PAT is not set, so the bot cannot push.")
+    prompt = build_prompt(task)
+
+    with temp_workspace() as workspace:
+        repo = git.clone_repo(task.repo_url, task.base_branch, workspace / "repo", settings.github_pat)
+        run_codex(repo, prompt, settings.agent_timeout_seconds)
+        if not git.has_changes(repo):
+            raise RunFailed("The agent finished without changing any file.")
+        suggestion, message = propose_branch_and_commit(prompt)
+        branch = normalize_branch_name(suggestion)
+        if git.branch_exists_remote(repo, branch, settings.github_pat):
+            branch = normalize_branch_name(suggestion, suffix=task.card_id)
+        # Commit before testing, so files created by the tests never end up in the pull request.
+        git.commit_all(repo, branch, message)
+        tested = run_tests(repo, settings.test_command, settings.test_timeout_seconds)
+        git.push_branch(repo, branch, settings.github_pat)
+
+    note = f"`{settings.test_command}` passed." if tested else "Not tested: no TEST_COMMAND is set."
+    return git.create_pull_request(
+        repo_url=task.repo_url,
+        head=branch,
+        base=task.base_branch,
+        title=task.title or message,
+        body=f"{prompt}\n\n---\nWritten by a coding agent. {note} Please review before merging.",
+        token=settings.github_pat,
+    )

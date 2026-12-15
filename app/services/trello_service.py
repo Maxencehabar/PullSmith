@@ -1,145 +1,63 @@
 import logging
-from functools import lru_cache
-from typing import Any
 
 import httpx
 
 from app.core.config import get_settings
-from app.domain.models import Task
 
 logger = logging.getLogger(__name__)
-STATUS_NAMES = {"PENDING", "WORKING", "SUBMITTED"}
+
+STATUS_LABELS = {"WORKING", "SUBMITTED"}
 
 
-def parse_trello_card(payload: dict[str, Any]) -> Task:
-    card = payload.get("action", {}).get("data", {}).get("card", {})
-    attachments = payload.get("action", {}).get("data", {}).get("attachments", [])
-    repo_url = next((a.get("url") for a in attachments if a.get("url")), "")
-    description = card.get("desc") or card.get("name") or "Trello card"
-    return Task(
-        source="trello",
-        reference=card.get("id", ""),
-        repo_url=repo_url,
-        description=description,
+def _call(method: str, path: str, **params: str) -> dict | list:
+    settings = get_settings()
+    if not (settings.trello_key and settings.trello_token):
+        raise RuntimeError("TRELLO_KEY and TRELLO_TOKEN are required")
+    # Credentials go in a header: in the URL they would end up in logs and error messages.
+    auth = f'OAuth oauth_consumer_key="{settings.trello_key}", oauth_token="{settings.trello_token}"'
+    resp = httpx.request(
+        method,
+        f"https://api.trello.com/1/{path}",
+        params=params,
+        headers={"Authorization": auth},
+        timeout=10,
+    )
+    resp.raise_for_status()
+    return resp.json()
+
+
+def get_card(card_id: str) -> dict:
+    return _call(
+        "GET", f"cards/{card_id}", fields="name,desc,idList,labels", attachments="true", checklists="all"
     )
 
 
-@lru_cache(maxsize=1)
-def _trello_auth() -> dict[str, str]:
-    settings = get_settings()
-    if not (settings.trello_key and settings.trello_token):
-        raise RuntimeError("Trello key/token not configured")
-    return {"key": settings.trello_key, "token": settings.trello_token}
+def get_list_id(name: str) -> str:
+    lists = _call("GET", f"boards/{get_settings().trello_board_id}/lists")
+    return next((item["id"] for item in lists if item["name"] == name), "")
 
 
-def _trello_client() -> httpx.Client:
-    return httpx.Client(timeout=10)
-
-
-def get_list_id_by_name(board_id: str, list_name: str) -> str:
-    auth = _trello_auth()
-    with _trello_client() as client:
-        resp = client.get(
-            f"https://api.trello.com/1/boards/{board_id}/lists",
-            params=auth,
-        )
-        resp.raise_for_status()
-        for lst in resp.json():
-            if lst.get("name") == list_name:
-                return lst.get("id", "")
-    return ""
-
-
-def move_card_to_list(card_id: str, list_id: str) -> None:
+def move_card(card_id: str, list_name: str) -> None:
+    list_id = get_list_id(list_name)
     if not list_id:
+        logger.warning("No list named %s on the board", list_name)
         return
-    auth = _trello_auth()
-    with _trello_client() as client:
-        resp = client.put(
-            f"https://api.trello.com/1/cards/{card_id}",
-            params={**auth, "idList": list_id},
-        )
-        resp.raise_for_status()
-    logger.info("Moved card %s to list %s", card_id, list_id)
+    _call("PUT", f"cards/{card_id}", idList=list_id)
 
 
 def add_comment(card_id: str, text: str) -> None:
-    auth = _trello_auth()
-    with _trello_client() as client:
-        resp = client.post(
-            f"https://api.trello.com/1/cards/{card_id}/actions/comments",
-            params={**auth, "text": text},
-        )
-        resp.raise_for_status()
-    logger.info("Added comment to card %s", card_id)
+    _call("POST", f"cards/{card_id}/actions/comments", text=text)
 
 
-def _get_labels(board_id: str) -> dict[str, str]:
-    auth = _trello_auth()
-    with _trello_client() as client:
-        resp = client.get(
-            f"https://api.trello.com/1/boards/{board_id}/labels",
-            params={**auth, "limit": 1000},
-        )
-        resp.raise_for_status()
-        labels = resp.json()
-        return {lbl.get("name", "").upper(): lbl.get("id", "") for lbl in labels}
-
-
-def _get_card_labels(card_id: str) -> list[str]:
-    auth = _trello_auth()
-    with _trello_client() as client:
-        resp = client.get(
-            f"https://api.trello.com/1/cards/{card_id}",
-            params={**auth, "fields": "idLabels"},
-        )
-        resp.raise_for_status()
-        data = resp.json()
-        return data.get("idLabels", [])
-
-
-def set_status_label(card_id: str, status: str, board_id: str) -> None:
-    if not card_id or not board_id or not status:
-        return
-    status_upper = status.upper()
-    if status_upper not in STATUS_NAMES:
-        logger.warning("Unknown status %s for card %s", status, card_id)
-        return
-    try:
-        label_map = _get_labels(board_id)
-        target_label = label_map.get(status_upper)
-        if not target_label:
-            logger.warning("Status label %s not found on board %s", status_upper, board_id)
-            return
-        current_labels = set(_get_card_labels(card_id))
-        status_label_ids = {lbl_id for name, lbl_id in label_map.items() if name in STATUS_NAMES}
-        to_remove = [lbl for lbl in current_labels if lbl in status_label_ids and lbl != target_label]
-        auth = _trello_auth()
-        with _trello_client() as client:
-            for lbl in to_remove:
-                client.delete(f"https://api.trello.com/1/cards/{card_id}/idLabels/{lbl}", params=auth)
-            if target_label not in current_labels:
-                client.post(
-                    f"https://api.trello.com/1/cards/{card_id}/idLabels",
-                    params={**auth, "value": target_label},
-                )
-        logger.info("Set status %s for card %s", status_upper, card_id)
-    except Exception as exc:  # noqa: BLE001
-        logger.warning("Failed to set status %s for card %s: %s", status, card_id, exc)
-
-
-def has_status_label(card_id: str, status: str, board_id: str) -> bool:
-    if not card_id or not board_id or not status:
-        return False
-    status_upper = status.upper()
-    if status_upper not in STATUS_NAMES:
-        return False
-    try:
-        label_map = _get_labels(board_id)
-        target_label = label_map.get(status_upper)
-        if not target_label:
-            return False
-        current_labels = set(_get_card_labels(card_id))
-        return target_label in current_labels
-    except Exception:
-        return False
+def set_status(card_id: str, status: str | None) -> None:
+    """Put one status label on the card, or none. Other labels are left alone."""
+    labels = _call("GET", f"boards/{get_settings().trello_board_id}/labels", limit="1000")
+    ids = {item["name"].upper(): item["id"] for item in labels if item["name"].upper() in STATUS_LABELS}
+    current = _call("GET", f"cards/{card_id}", fields="idLabels")["idLabels"]
+    for name, label_id in ids.items():
+        if name != status and label_id in current:
+            _call("DELETE", f"cards/{card_id}/idLabels/{label_id}")
+    if status and status not in ids:
+        logger.warning("No label named %s on the board", status)
+    elif status and ids[status] not in current:
+        _call("POST", f"cards/{card_id}/idLabels", value=ids[status])
